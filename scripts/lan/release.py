@@ -110,14 +110,15 @@ def stamp_android(args):
     apk_version_code = 2000 + CONFIG['android_version_code']
     if f"versionCode='{apk_version_code}'" not in badging:
         raise ValueError('Android version code does not match the release configuration')
-    certificate = re.search(r'Signer #1 certificate SHA-256 digest: ([0-9a-fA-F]{64})', signer)
-    if not certificate:
+    certificates = {value.lower() for value in re.findall(
+        r'^Signer[^\r\n]* certificate SHA-256 digest: ([0-9a-fA-F]{64})\s*$', signer, re.MULTILINE)}
+    if len(certificates) != 1:
         raise ValueError('Could not verify the Android signing certificate')
     if args.mode == 'release' and (debuggable or 'android debug' in signer.lower()):
         raise ValueError('Debuggable or debug-signed APKs cannot enter a release package')
     info = build_info('android-arm64', args.commit, args.mode)
     info.update(sha256=sha256(apk), debuggable=debuggable,
-                certificate_sha256=certificate.group(1).lower())
+                certificate_sha256=next(iter(certificates)))
     write_json(apk.with_suffix('.build.json'), info)
 
 

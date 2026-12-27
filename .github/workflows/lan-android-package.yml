@@ -103,10 +103,17 @@ jobs:
           flutter build apk --release --target-platform android-arm64 --split-per-abi
           mkdir -p "$GITHUB_WORKSPACE/signed-apk"
           cp build/app/outputs/flutter-apk/app-arm64-v8a-release.apk "$GITHUB_WORKSPACE/signed-apk/rustdesk-1.5.5-aarch64.apk"
+      - name: Retain signed APK candidate for diagnostics
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: lan-android-candidate-aarch64
+          path: signed-apk/*.apk
+          if-no-files-found: error
       - name: Verify and stamp Android package
         run: |
           SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
           BUILD_TOOLS="$SDK_ROOT/build-tools/$(ls "$SDK_ROOT/build-tools" | sort -V | tail -n 1)"
+          "$BUILD_TOOLS/apksigner" verify --print-certs signed-apk/rustdesk-1.5.5-aarch64.apk
           python scripts/lan/release.py stamp-android --apk signed-apk/rustdesk-1.5.5-aarch64.apk --build-tools "$BUILD_TOOLS" --commit "$SOURCE_COMMIT" --mode release
       - name: Retain verified Android release
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a

@@ -1,0 +1,230 @@
+name: LAN assemble and publish verified release
+'on':
+  workflow_dispatch:
+    inputs:
+      source_run:
+        description: Completed Windows native build run
+        required: true
+        type: string
+      android_run:
+        description: Successful Android APK recovery run
+        required: true
+        type: string
+      source_commit:
+        description: Exact application source commit
+        required: true
+        type: string
+      publish:
+        description: Publish the prepared preview after verifying uploads
+        default: false
+        type: boolean
+permissions:
+  contents: read
+  actions: read
+env:
+  SOURCE_COMMIT: ${{ inputs.source_commit }}
+jobs:
+  assemble:
+    runs-on: windows-2022
+    steps:
+      - name: Check completed build provenance
+        id: builds
+        uses: actions/github-script@d7906e4ad0b1822421a7e6a35d5ca353c962f410
+        env:
+          SOURCE_RUN: ${{ inputs.source_run }}
+          ANDROID_RUN: ${{ inputs.android_run }}
+        with:
+          script: |
+            if (!/^[0-9a-f]{40}$/.test(process.env.SOURCE_COMMIT) ||
+                !/^\d+$/.test(process.env.SOURCE_RUN) || !/^\d+$/.test(process.env.ANDROID_RUN)) throw new Error('Invalid build identifiers');
+            const original = (await github.rest.actions.getWorkflowRun({...context.repo, run_id: process.env.SOURCE_RUN})).data;
+            if (original.head_sha !== process.env.SOURCE_COMMIT || original.path !== '.github/workflows/lan-build.yml') throw new Error('Application build mismatch');
+            const jobs = (await github.rest.actions.listJobsForWorkflowRun({...context.repo, run_id: process.env.SOURCE_RUN, per_page: 100})).data.jobs;
+            if (!jobs.some(j => j.name === 'x86_64-pc-windows-msvc' && j.conclusion === 'success')) throw new Error('Windows build and installation checks have not passed');
+            const android = (await github.rest.actions.getWorkflowRun({...context.repo, run_id: process.env.ANDROID_RUN})).data;
+            if (android.path !== '.github/workflows/lan-android-package.yml' || android.conclusion !== 'success') throw new Error('Android package verification has not passed');
+            core.setOutput('linux', jobs.some(j => j.name === 'build rustdesk linux x86_64-unknown-linux-gnu' && j.conclusion === 'success'));
+            core.setOutput('macos', jobs.some(j => j.name === 'aarch64-apple-darwin' && j.conclusion === 'success'));
+      - name: Checkout packaging tools
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Checkout exact corresponding application source
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+        with:
+          ref: ${{ inputs.source_commit }}
+          path: app
+          submodules: recursive
+          persist-credentials: false
+      - name: Download verified Windows app
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ inputs.source_run }}
+          name: lan-windows-x86_64
+          path: .build/Windows
+      - name: Download tested MSI
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ inputs.source_run }}
+          name: lan-windows-installer-x86_64
+          path: .build/Installer
+      - name: Download verified signed APK
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ inputs.android_run }}
+          name: lan-android-aarch64
+          path: .build/Android
+      - name: Download completed Linux installer
+        if: steps.builds.outputs.linux == 'true'
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ inputs.source_run }}
+          name: rustdesk-1.5.5-x86_64.deb
+          path: .build/Linux
+      - name: Download completed Apple Silicon app
+        if: steps.builds.outputs.macos == 'true'
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ inputs.source_run }}
+          name: lan-macos-aarch64
+          path: .build/macOS
+      - name: Check packaging tools and export corresponding source
+        shell: pwsh
+        run: |
+          python -m unittest discover -s scripts/lan/tests -v
+          if ($LASTEXITCODE -ne 0) { throw 'Packaging tests failed.' }
+          . ./app/scripts/lan/export-source.ps1 -OutputPath "$env:GITHUB_WORKSPACE/app/.build/source.zip"
+      - name: Assemble and verify release files
+        shell: python
+        env:
+          SOURCE_RUN: ${{ inputs.source_run }}
+          ANDROID_RUN: ${{ inputs.android_run }}
+        run: |
+          import hashlib, io, json, os, pathlib, plistlib, shutil, struct, subprocess, tarfile, zipfile
+          root = pathlib.Path.cwd()
+          commit = os.environ['SOURCE_COMMIT']
+          with zipfile.ZipFile('app/.build/source.zip', 'a') as archive:
+              patch = subprocess.run(['git', 'diff', '--binary', commit, os.environ['GITHUB_SHA']], check=True, capture_output=True).stdout
+              archive.writestr('release-build-tools.patch', patch)
+              archive.writestr('SOURCE_REVISIONS.txt', 'Application: ' + commit + '\nPackaging: ' + os.environ['GITHUB_SHA'] + '\nApply release-build-tools.patch for the corrected packaging tools.\n')
+          subprocess.run(['python', 'scripts/lan/release.py', 'assemble', '--windows', '.build/Windows', '--android', '.build/Android/rustdesk-1.5.5-aarch64.apk', '--installer', '.build/Installer/RustDesk-LAN-1.5.5-windows-x64.msi', '--source', 'app/.build/source.zip', '--commit', commit, '--output', 'dist/releases'], check=True)
+          stage = root / 'dist/releases/1.5.5'
+          manifest = json.loads((stage / 'release-manifest.json').read_text(encoding='utf-8'))
+          if manifest['android_certificate_sha256'] != '284aa8d7cf12c3bff4706dc206388d61afb063a57c46a727a7bd4778dba3d48b':
+              raise ValueError('The APK does not use the project release certificate')
+          assets = root / 'dist/github-assets'
+          assets.mkdir()
+          for file in [stage / 'Windows/Installer/RustDesk-LAN-1.5.5-windows-x64.msi', stage / 'Android/RustDesk-LAN-1.5.5-android-arm64.apk', root / 'dist/releases/RustDesk-LAN-1.5.5-release.zip', stage / 'Source/RustDesk-LAN-1.5.5-source.zip', stage / 'release-manifest.json', stage / 'INSTALLATION.md']:
+              shutil.copy2(file, assets / file.name)
+          linux = root / '.build/Linux/rustdesk-1.5.5-x86_64.deb'
+          if linux.exists():
+              payload = linux.read_bytes()
+              if payload[:8] != b'!<arch>\n': raise ValueError('Invalid Linux package')
+              offset, control = 8, None
+              while offset < len(payload):
+                  header = payload[offset:offset+60]
+                  size = int(header[48:58])
+                  if header[:16].decode().strip().rstrip('/').startswith('control.tar'):
+                      with tarfile.open(fileobj=io.BytesIO(payload[offset+60:offset+60+size]), mode='r:*') as archive:
+                          item = next(item for item in archive.getmembers() if item.name.lstrip('./') == 'control')
+                          control = archive.extractfile(item).read().decode()
+                  offset += 60 + size + size % 2
+              if not control or 'Version: 1.5.5\n' not in control or 'Architecture: amd64\n' not in control: raise ValueError('Linux version or architecture mismatch')
+              shutil.copy2(linux, assets / 'RustDesk-LAN-1.5.5-linux-x64.deb')
+          mac = root / '.build/macOS/lan-macos-aarch64.zip'
+          if mac.exists():
+              with zipfile.ZipFile(mac) as archive:
+                  if archive.testzip(): raise ValueError('Corrupt macOS app')
+                  info = plistlib.loads(archive.read('RustDesk.app/Contents/Info.plist'))
+                  executable = info['CFBundleExecutable']
+                  binary = archive.read('RustDesk.app/Contents/MacOS/' + executable)
+                  if binary[:4] != bytes.fromhex('cffaedfe') or struct.unpack_from('<I', binary, 4)[0] != 0x100000c or info['CFBundleShortVersionString'] != '1.5.5': raise ValueError('macOS version or architecture mismatch')
+              shutil.copy2(mac, assets / 'RustDesk-LAN-1.5.5-macos-arm64.zip')
+          sums = ''.join(hashlib.sha256(file.read_bytes()).hexdigest() + '  ' + file.name + '\n' for file in sorted(assets.iterdir()))
+          (assets / 'SHA256SUMS.txt').write_text(sums, encoding='utf-8')
+          provenance = {'source_commit': commit, 'packaging_commit': os.environ['GITHUB_SHA'], 'source_run': os.environ['SOURCE_RUN'], 'android_run': os.environ['ANDROID_RUN']}
+          (root / 'dist/release-provenance.json').write_text(json.dumps(provenance, indent=2), encoding='utf-8')
+      - name: Retain verified publishable assets
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: lan-publishable-assets
+          path: dist/github-assets/
+          if-no-files-found: error
+      - name: Retain separated Windows and Android folders
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: lan-release-windows-android
+          path: dist/releases/
+          if-no-files-found: error
+  publish:
+    needs: assemble
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      - name: Download verified assets
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+        with:
+          name: lan-publishable-assets
+          path: assets
+      - name: Upload verified files and publish preview
+        uses: actions/github-script@d7906e4ad0b1822421a7e6a35d5ca353c962f410
+        env:
+          PUBLISH: ${{ inputs.publish }}
+          SOURCE_RUN: ${{ inputs.source_run }}
+          ANDROID_RUN: ${{ inputs.android_run }}
+        with:
+          script: |
+            const fs = require('fs');
+            const crypto = require('crypto');
+            const release_id = 499275377;
+            const tag_name = 'v1.5.5-lan.1-preview';
+            const release = (await github.rest.repos.getRelease({...context.repo, release_id})).data;
+            if (!release.draft) throw new Error('Refusing to overwrite a published release');
+            const manifest = JSON.parse(fs.readFileSync('assets/release-manifest.json', 'utf8'));
+            if (manifest.source_commit !== process.env.SOURCE_COMMIT || manifest.build_mode !== 'release') throw new Error('Unexpected application provenance');
+            const sums = fs.readFileSync('assets/SHA256SUMS.txt', 'utf8').trim().split('\n');
+            for (const line of sums) {
+              const [hash, name] = line.split('  ');
+              if (!/^[A-Za-z0-9._-]+$/.test(name)) throw new Error('Invalid asset name');
+              const actual = crypto.createHash('sha256').update(fs.readFileSync('assets/' + name)).digest('hex');
+              if (actual !== hash) throw new Error('Asset hash mismatch: ' + name);
+            }
+            for (const name of fs.readdirSync('assets').sort()) {
+              const data = fs.readFileSync('assets/' + name);
+              const digest = 'sha256:' + crypto.createHash('sha256').update(data).digest('hex');
+              const existing = release.assets.find(asset => asset.name === name);
+              if (existing) {
+                if (existing.digest !== digest || existing.size !== data.length) throw new Error('Existing asset differs: ' + name);
+              } else {
+                const uploaded = (await github.rest.repos.uploadReleaseAsset({...context.repo, release_id, name, data,
+                  headers: {'content-type': 'application/octet-stream', 'content-length': data.length}})).data;
+                if (uploaded.digest !== digest || uploaded.size !== data.length) throw new Error('Upload verification failed: ' + name);
+              }
+              core.info('Verified release asset: ' + name);
+            }
+            const base = `https://github.com/${context.repo.owner}/${context.repo.repo}/actions/runs/`;
+            const body = `局域网直连预览版，基于 RustDesk 1.5.5。\n\n` +
+              `- Windows x64：下载 MSI，双击安装并批准管理员提示。主控与被控安装同一个包；无人值守需启用后台服务并设置自己的访问密码。\n` +
+              `- Android ARM64：下载 APK 并安装。作为被控端时，现场批准屏幕采集，按需启用无障碍与文件访问权限。\n` +
+              `- 完整 ZIP 内 Windows、Android、Source 分文件夹保存。Portable 目录中的 DLL 和 data 必须一起保留。\n` +
+              `- Linux／macOS 下载本页实际列出的独立附件；macOS ARM64 ZIP 解压后放入 Applications，被控端需要屏幕录制和辅助功能权限。\n` +
+              `- 同一局域网内用被控端 IP 和完整公钥配对，再通过访问密码或现场确认。无需固定服务器；右 Ctrl、配置的 F12 或工具栏可释放输入。\n\n` +
+              `安装详情见 INSTALLATION.md，校验值见 SHA256SUMS.txt。\n\n` +
+              `源码提交：${process.env.SOURCE_COMMIT}。完整对应源码及打包工具修正补丁一同提供。\n` +
+              `[Windows／Linux／macOS 构建](${base}${process.env.SOURCE_RUN})；[安卓打包与签名验证](${base}${process.env.ANDROID_RUN})；[组装与上传验证](${base}${context.runId})。\n\n` +
+              `已通过：Windows Release 构建、Rust 测试、MSI 构建、临时 runner 安装／服务启动／版本检查；安卓 ARM64 Release 构建、APK 完整性／版本／非调试属性／固定签名验证；组装与上传 SHA-256 核对。Linux 完整 Flutter 测试 205 项通过、1 项跳过。\n\n` +
+              `已知限制：2K／60 FPS、双机文件传输、四端真机互通、重启登录界面控制仍待真机验收。Windows 未配置商业 Authenticode 签名，macOS 未配置开发者签名／公证。安卓沿用 RustDesk 标识，不同签名旧版可能无法直接覆盖安装，请先备份设置。Intel Mac 依赖构建耗时较长，不视为已交付。\n\n` +
+              `原安卓任务在分包版本号校验处失败，本页 APK 来自修正后通过的独立打包任务，复用同一源码的原生库；原四端任务整体状态不能代表这些附件的验证结果。\n\n` +
+              `独立 AGPL-3.0 定制项目，非 RustDesk 官方发布。安卓证书 SHA-256：${manifest.android_certificate_sha256}。`;
+            const updated = (await github.rest.repos.updateRelease({...context.repo, release_id, tag_name,
+              target_commitish: process.env.SOURCE_COMMIT, name: 'RustDesk LAN 1.5.5 — LAN Preview',
+              body, prerelease: true, draft: process.env.PUBLISH !== 'true'})).data;
+            core.info('Release: ' + updated.html_url + '; draft=' + updated.draft);

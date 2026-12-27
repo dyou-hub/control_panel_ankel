@@ -113,6 +113,20 @@ class ReleasePackagingTests(unittest.TestCase):
                     with self.assertRaisesRegex(ValueError, 'version code'):
                         release.stamp_android(args)
 
+    def test_accepts_sdk_range_signer_labels_and_refuses_conflicting_certificates(self):
+        args = argparse.Namespace(apk=self.apk, build_tools=self.root, commit=self.commit, mode='release')
+        certificate = 'b' * 64
+        line = 'Signer (minSdkVersion=24, maxSdkVersion=32) certificate SHA-256 digest: ' + certificate
+        badging = "package: name='com.carriez.flutter_hbb' versionCode='2073' versionName='1.5.5'"
+        with mock.patch.object(release.subprocess, 'run') as run:
+            run.side_effect = [mock.Mock(stdout=line), mock.Mock(stdout=badging)]
+            release.stamp_android(args)
+        self.assertEqual(json.loads(self.apk.with_suffix('.build.json').read_text())['certificate_sha256'], certificate)
+        with mock.patch.object(release.subprocess, 'run') as run:
+            run.side_effect = [mock.Mock(stdout=line + '\nSigner #1 certificate SHA-256 digest: ' + 'c' * 64), mock.Mock(stdout=badging)]
+            with self.assertRaisesRegex(ValueError, 'signing certificate'):
+                release.stamp_android(args)
+
 
 if __name__ == '__main__':
     unittest.main()
