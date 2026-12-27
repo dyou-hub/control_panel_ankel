@@ -6,9 +6,9 @@
 
 已通过：两项新增 Flutter 配对单元测试、新增配对界面／输入策略／测试的 Dart 静态分析、新增 Rust 文件格式化、PowerShell 脚本语法检查、工作流 YAML 解析、actionlint 工作流检查和 `git diff --check`。另外检查了接入功能的六个现有 Dart 文件，没有分析错误；存在上游已有的提示和警告，没有扩大范围修改。
 
-尚未通过：完整 Rust／Flutter 编译、Rust 会话握手测试、完整 Flutter 测试集、双机视频与文件传输、重启登录界面以及四平台真机互通。构建工具和依赖保存在 `.tools/`，不进入源码包。
+待完成：完整 Rust／Flutter 原生编译、Rust 会话握手测试、双机视频与文件传输、重启登录界面以及四平台真机互通。GitHub macOS ARM64 runner 上的完整 Flutter 测试步骤已通过；本地完整 Flutter 测试为 203 项通过、2 项跳过、1 项失败，失败项是已有的下载目录符号链接测试，原因是当前 Windows 账户缺少创建符号链接的权限。构建工具和依赖保存在 `.tools/`，不进入源码包。
 
-本地 vcpkg 编译器探测和 AOM 媒体库编译已通过，其余原生依赖尚未全部构建完成；中文路径传入 CMake 环境变量有编码问题，构建时使用临时英文盘符。Flutter 依赖已经按锁文件补齐，桌面插件生成遇到 Windows 符号链接权限要求，配对测试通过 `flutter test --no-pub` 运行。完整 Flutter 本地构建还需要 CI 的 `bridge-artifact`；按工程 `AGENTS.md` 要求没有在本地运行桥接生成器。
+本地 vcpkg 编译器探测和 AOM 媒体库编译已通过，其余原生依赖尚未全部构建完成；中文路径传入 CMake 环境变量有编码问题，构建时使用临时英文盘符。Flutter 依赖已经按锁文件补齐，桥接文件从本项目 CI 的 `bridge-artifact` 下载；按工程 `AGENTS.md` 要求没有在本地运行桥接生成器。使用真实生成类型完成接入文件的 Dart 分析，没有分析错误，上游已有警告仍保留。
 
 ## Windows／Android 发布整理
 
@@ -18,7 +18,11 @@
 
 已经在本机私有目录创建固定安卓发布密钥，并通过加密 keystore 读回及证书／私钥匹配验证。私钥和密码不进入源码或发布包。发布版本、Cargo 版本和 Flutter 版本／versionCode 的一致性检查已通过。
 
-**当前仍没有真实的 MSI 或 APK，也没有执行这次修改后的 GitHub Actions 发布构建工作流。** `dist/releases/pending` 只记录待构建状态。需要将最新源码上传到自己的 GitHub 仓库并配置签名 secrets，才能执行完整构建。安装／启动测试是工作流中待执行的步骤，不能写成已验收通过。
+**当前尚未发布真实 MSI 或 APK。** 最新源码已推送到 `dyou-hub/control_panel_ankel`，固定安卓签名 secrets 已加密配置到该仓库，四平台 Actions 构建正在执行。Release 仍为草稿；`dist/releases/pending` 只记录待构建状态。安装／服务启动测试必须等待 Windows 构建完成，不能写成已验收通过。
+
+构建排障只修复了三处实际阻塞：Windows runner 缺少 `unzip` 时改用校验过哈希的 Flutter 官方 ZIP 与 PowerShell 解压；两个旧 Flutter 测试替身补充已有配置读取接口；局域网 IPv6 判断改用 Rust 1.75 可用的前缀判断。受影响的 28 项 Flutter 测试、本次 IPv6 判断的 Rust 1.75 边界测试和四项打包测试均已通过。没有修改原有符号链接测试，也没有升级工程 Rust 工具链。
+
+随后安卓 Rust 核心和 Release APK 均已编译成功，发布校验在 ARM64 分包的 versionCode 上失败：Flutter 3.24.5 的 `--split-per-abi` 为 ARM64 加上 2000，实际应为 2073，原校验误用基础编号 73。已修正校验，并以一项测试覆盖正确编号与三个错误编号；当前五项打包测试均通过。新增只读 APK 打包恢复工作流，核对原构建 run／源码提交，复用该提交已编好的核心库和桥接文件，仅重做签名 APK 打包。它不重启正在运行的 Windows 构建，也不改变应用代码。
 
 ## 现有代码改动范围
 
@@ -45,6 +49,9 @@ GitHub 上传准备已另行检查：中文项目 README 已替换首页，上�
 | `.gitignore` | 排除项目本地工具和输出包，保留必需源码图片和脚本，避免新仓库初次导入时遗漏构建输入。 |
 | `README.md` | 改为本项目的中文 GitHub 首页，说明功能目标、真实完成状态、使用和发布步骤；上游说明保留在 `docs/upstream`。 |
 | `flutter/android/app/build.gradle` | 仅在签名属性显式提供 storeType 时采用该类型，使固定 PKCS12 发布密钥可用；原有未设置该属性的构建路径不变。 |
+| `flutter/test/shortcut_model_test.dart`、`flutter/test/account_password_login_test.dart` | 只补全测试替身的配置读取接口，保持这些旧测试原先的非局域网模式；不改变应用运行时行为。 |
+
+发布排障另修改新增模块 `src/lan_only.rs` 的 IPv6 私有／链路本地地址判断，保留原有允许范围并兼容 Rust 1.75；新增边界断言覆盖 `fc00`、`fe80`、`febf` 与相邻拒绝范围。新增工作流 `.github/workflows/lan-build.yml` 的 Windows SDK 安装及自定义引擎目标目录改用实际 Flutter 路径；新增打包脚本 `scripts/lan/release.py` 将英文安装说明纳入发布 ZIP。此次排障没有扩大已有共享运行路径或子模块的改动范围。
 
 配对界面、直连逻辑、测试、构建脚本和只读四端工作流放在新增文件中。上游共用构建工作流保持原有内容；局域网工作流单独保留产物，只读仓库权限即可运行。正式安卓签名使用用户自己的私有密钥，不依赖上游发布凭据。本次发布整理没有扩大 Rust／Dart 运行时代码的改动范围；已有构建脚本只调整输出目录与源码导出保护。
 

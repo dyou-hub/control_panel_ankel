@@ -106,7 +106,9 @@ def stamp_android(args):
         raise ValueError('Unexpected Android application ID')
     if f"versionName='{CONFIG['version']}'" not in badging:
         raise ValueError('Android app version does not match the release configuration')
-    if f"versionCode='{CONFIG['android_version_code']}'" not in badging:
+    # Flutter --split-per-abi adds 2 * 1000 to the base version code for ARM64.
+    apk_version_code = 2000 + CONFIG['android_version_code']
+    if f"versionCode='{apk_version_code}'" not in badging:
         raise ValueError('Android version code does not match the release configuration')
     certificate = re.search(r'Signer #1 certificate SHA-256 digest: ([0-9a-fA-F]{64})', signer)
     if not certificate:

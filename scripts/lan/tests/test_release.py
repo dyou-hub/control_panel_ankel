@@ -7,6 +7,7 @@ from pathlib import Path
 import struct
 import tempfile
 import unittest
+from unittest import mock
 import zipfile
 
 
@@ -97,6 +98,20 @@ class ReleasePackagingTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'debuggable'):
             self.assemble()
         self.assertFalse(self.args.output.exists())
+
+    def test_checks_arm64_split_apk_version_code(self):
+        args = argparse.Namespace(apk=self.apk, build_tools=self.root, commit=self.commit, mode='release')
+        signer = 'Signer #1 certificate SHA-256 digest: ' + 'b' * 64
+        for code in (2073, 73, 1073, 2074):
+            with self.subTest(version_code=code), mock.patch.object(release.subprocess, 'run') as run:
+                badging = f"package: name='com.carriez.flutter_hbb' versionCode='{code}' versionName='1.5.5'"
+                run.side_effect = [mock.Mock(stdout=signer), mock.Mock(stdout=badging)]
+                if code == 2073:
+                    release.stamp_android(args)
+                    self.assertFalse(json.loads(self.apk.with_suffix('.build.json').read_text())['debuggable'])
+                else:
+                    with self.assertRaisesRegex(ValueError, 'version code'):
+                        release.stamp_android(args)
 
 
 if __name__ == '__main__':
