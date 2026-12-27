@@ -43,14 +43,6 @@ jobs:
           && s.conclusion === ''success''))) throw new Error(''The candidate APK was not successfully built'');
 
           '
-    - name: Download existing signed APK candidate
-      if: inputs.candidate_run != ''
-      uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
-      with:
-        github-token: ${{ github.token }}
-        run-id: ${{ inputs.candidate_run }}
-        name: lan-android-candidate-aarch64
-        path: signed-apk
     - name: Verify native build provenance
       uses: actions/github-script@d7906e4ad0b1822421a7e6a35d5ca353c962f410
       with:
@@ -158,6 +150,14 @@ jobs:
         path: signed-apk/*.apk
         if-no-files-found: error
       if: inputs.candidate_run == ''
+    - name: Download existing signed APK candidate
+      if: inputs.candidate_run != ''
+      uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+      with:
+        github-token: ${{ github.token }}
+        run-id: ${{ inputs.candidate_run }}
+        name: lan-android-candidate-aarch64
+        path: signed-apk
     - name: Verify and stamp Android package
       run: 'SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
 
