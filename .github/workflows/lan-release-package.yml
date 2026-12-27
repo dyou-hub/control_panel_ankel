@@ -10,6 +10,10 @@ name: LAN assemble and publish verified release
         description: Successful Android APK recovery run
         required: true
         type: string
+      desktop_run:
+        description: Successful desktop recovery run for Windows and Apple Silicon
+        required: true
+        type: string
       source_commit:
         description: Exact application source commit
         required: true
@@ -24,7 +28,31 @@ permissions:
 env:
   SOURCE_COMMIT: ${{ inputs.source_commit }}
 jobs:
+  await-builds:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - name: Wait on GitHub for the required builds
+        uses: actions/github-script@d7906e4ad0b1822421a7e6a35d5ca353c962f410
+        env:
+          ANDROID_RUN: ${{ inputs.android_run }}
+          DESKTOP_RUN: ${{ inputs.desktop_run }}
+        with:
+          script: |
+            for (const id of [process.env.ANDROID_RUN, process.env.DESKTOP_RUN]) {
+              if (!/^\d+$/.test(id)) throw new Error('Invalid build run');
+            }
+            for (let attempt = 0; attempt < 210; attempt++) {
+              const runs = await Promise.all([process.env.ANDROID_RUN, process.env.DESKTOP_RUN].map(async id =>
+                (await github.rest.actions.getWorkflowRun({...context.repo, run_id: id})).data));
+              if (runs.some(run => run.status === 'completed' && run.conclusion !== 'success')) throw new Error('A required build failed; no release will be published.');
+              if (runs.every(run => run.conclusion === 'success')) return;
+              if (attempt % 10 === 0) core.info('Waiting for the desktop and Android verification jobs on GitHub.');
+              await new Promise(resolve => setTimeout(resolve, 30000));
+            }
+            throw new Error('Build wait timed out; no release will be published.');
   assemble:
+    needs: await-builds
     runs-on: windows-2022
     steps:
       - name: Check completed build provenance
@@ -33,18 +61,21 @@ jobs:
         env:
           SOURCE_RUN: ${{ inputs.source_run }}
           ANDROID_RUN: ${{ inputs.android_run }}
+          DESKTOP_RUN: ${{ inputs.desktop_run }}
         with:
           script: |
             if (!/^[0-9a-f]{40}$/.test(process.env.SOURCE_COMMIT) ||
-                !/^\d+$/.test(process.env.SOURCE_RUN) || !/^\d+$/.test(process.env.ANDROID_RUN)) throw new Error('Invalid build identifiers');
+                !/^\d+$/.test(process.env.SOURCE_RUN) || !/^\d+$/.test(process.env.ANDROID_RUN) || !/^\d+$/.test(process.env.DESKTOP_RUN)) throw new Error('Invalid build identifiers');
             const original = (await github.rest.actions.getWorkflowRun({...context.repo, run_id: process.env.SOURCE_RUN})).data;
             if (original.head_sha !== process.env.SOURCE_COMMIT || original.path !== '.github/workflows/lan-build.yml') throw new Error('Application build mismatch');
             const jobs = (await github.rest.actions.listJobsForWorkflowRun({...context.repo, run_id: process.env.SOURCE_RUN, per_page: 100})).data.jobs;
-            if (!jobs.some(j => j.name === 'x86_64-pc-windows-msvc' && j.conclusion === 'success')) throw new Error('Windows build and installation checks have not passed');
+            const desktop = (await github.rest.actions.getWorkflowRun({...context.repo, run_id: process.env.DESKTOP_RUN})).data;
+            const desktopJobs = (await github.rest.actions.listJobsForWorkflowRun({...context.repo, run_id: process.env.DESKTOP_RUN, per_page: 100})).data.jobs;
+            if (desktop.path !== '.github/workflows/lan-desktop-release.yml' || !desktopJobs.some(j => j.name === 'windows-release' && j.conclusion === 'success')) throw new Error('Windows build and installation checks have not passed');
             const android = (await github.rest.actions.getWorkflowRun({...context.repo, run_id: process.env.ANDROID_RUN})).data;
             if (android.path !== '.github/workflows/lan-android-package.yml' || android.conclusion !== 'success') throw new Error('Android package verification has not passed');
             core.setOutput('linux', jobs.some(j => j.name === 'build rustdesk linux x86_64-unknown-linux-gnu' && j.conclusion === 'success'));
-            core.setOutput('macos', jobs.some(j => j.name === 'aarch64-apple-darwin' && j.conclusion === 'success'));
+            core.setOutput('macos', desktopJobs.some(j => j.name === 'macos-release' && j.conclusion === 'success'));
       - name: Checkout packaging tools
         uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
         with:
@@ -61,14 +92,14 @@ jobs:
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
         with:
           github-token: ${{ github.token }}
-          run-id: ${{ inputs.source_run }}
+          run-id: ${{ inputs.desktop_run }}
           name: lan-windows-x86_64
           path: .build/Windows
       - name: Download tested MSI
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
         with:
           github-token: ${{ github.token }}
-          run-id: ${{ inputs.source_run }}
+          run-id: ${{ inputs.desktop_run }}
           name: lan-windows-installer-x86_64
           path: .build/Installer
       - name: Download verified signed APK
@@ -91,7 +122,7 @@ jobs:
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
         with:
           github-token: ${{ github.token }}
-          run-id: ${{ inputs.source_run }}
+          run-id: ${{ inputs.desktop_run }}
           name: lan-macos-aarch64
           path: .build/macOS
       - name: Check packaging tools and export corresponding source
@@ -105,6 +136,7 @@ jobs:
         env:
           SOURCE_RUN: ${{ inputs.source_run }}
           ANDROID_RUN: ${{ inputs.android_run }}
+          DESKTOP_RUN: ${{ inputs.desktop_run }}
         run: |
           import hashlib, io, json, os, pathlib, plistlib, shutil, struct, subprocess, tarfile, zipfile
           root = pathlib.Path.cwd()
@@ -148,7 +180,7 @@ jobs:
               shutil.copy2(mac, assets / 'RustDesk-LAN-1.5.5-macos-arm64.zip')
           sums = ''.join(hashlib.sha256(file.read_bytes()).hexdigest() + '  ' + file.name + '\n' for file in sorted(assets.iterdir()))
           (assets / 'SHA256SUMS.txt').write_text(sums, encoding='utf-8')
-          provenance = {'source_commit': commit, 'packaging_commit': os.environ['GITHUB_SHA'], 'source_run': os.environ['SOURCE_RUN'], 'android_run': os.environ['ANDROID_RUN']}
+          provenance = {'source_commit': commit, 'packaging_commit': os.environ['GITHUB_SHA'], 'source_run': os.environ['SOURCE_RUN'], 'android_run': os.environ['ANDROID_RUN'], 'desktop_run': os.environ['DESKTOP_RUN']}
           (root / 'dist/release-provenance.json').write_text(json.dumps(provenance, indent=2), encoding='utf-8')
       - name: Retain verified publishable assets
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
@@ -180,6 +212,7 @@ jobs:
           PUBLISH: ${{ inputs.publish }}
           SOURCE_RUN: ${{ inputs.source_run }}
           ANDROID_RUN: ${{ inputs.android_run }}
+          DESKTOP_RUN: ${{ inputs.desktop_run }}
         with:
           script: |
             const fs = require('fs');
@@ -219,7 +252,7 @@ jobs:
               `- 同一局域网内用被控端 IP 和完整公钥配对，再通过访问密码或现场确认。无需固定服务器；右 Ctrl、配置的 F12 或工具栏可释放输入。\n\n` +
               `安装详情见 INSTALLATION.md，校验值见 SHA256SUMS.txt。\n\n` +
               `源码提交：${process.env.SOURCE_COMMIT}。完整对应源码及打包工具修正补丁一同提供。\n` +
-              `[Windows／Linux／macOS 构建](${base}${process.env.SOURCE_RUN})；[安卓打包与签名验证](${base}${process.env.ANDROID_RUN})；[组装与上传验证](${base}${context.runId})。\n\n` +
+              `[原始原生库／Linux 构建](${base}${process.env.SOURCE_RUN})；[Windows／macOS 恢复构建](${base}${process.env.DESKTOP_RUN})；[安卓打包与签名验证](${base}${process.env.ANDROID_RUN})；[组装与上传验证](${base}${context.runId})。\n\n` +
               `已通过：Windows Release 构建、Rust 测试、MSI 构建、临时 runner 安装／服务启动／版本检查；安卓 ARM64 Release 构建、APK 完整性／版本／非调试属性／固定签名验证；组装与上传 SHA-256 核对。Linux 完整 Flutter 测试 205 项通过、1 项跳过。\n\n` +
               `已知限制：2K／60 FPS、双机文件传输、四端真机互通、重启登录界面控制仍待真机验收。Windows 未配置商业 Authenticode 签名，macOS 未配置开发者签名／公证。安卓沿用 RustDesk 标识，不同签名旧版可能无法直接覆盖安装，请先备份设置。Intel Mac 依赖构建耗时较长，不视为已交付。\n\n` +
               `原安卓任务在分包版本号校验处失败，本页 APK 来自修正后通过的独立打包任务，复用同一源码的原生库；原四端任务整体状态不能代表这些附件的验证结果。\n\n` +

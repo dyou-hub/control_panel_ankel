@@ -7663,7 +7663,7 @@ mod test {
             let (served, controller, _) = stalled_incoming().await;
             controllers.push(controller);
             // Each from an address of its own, so only the global limit is in play.
-            let addr: SocketAddr = format!("192.0.2.{}:1", i + 1).parse().unwrap();
+            let addr: SocketAddr = format!("10.255.0.{}:1", i + 1).parse().unwrap();
             let server = server.clone();
             handshakes.push(tokio::spawn(async move {
                 crate::server::create_tcp_connection(server, served, addr, true, Default::default())
@@ -7680,7 +7680,7 @@ mod test {
         assert!(handshakes.iter().all(|h| !h.is_finished()));
 
         let (served, _controller, _) = stalled_incoming().await;
-        let addr: SocketAddr = "192.0.2.200:1".parse().unwrap();
+        let addr: SocketAddr = "10.255.0.200:1".parse().unwrap();
         let refused = crate::server::create_tcp_connection(
             server.clone(),
             served,

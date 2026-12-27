@@ -118,9 +118,10 @@ class ReleasePackagingTests(unittest.TestCase):
         certificate = 'b' * 64
         line = 'Signer (minSdkVersion=24, maxSdkVersion=32) certificate SHA-256 digest: ' + certificate
         badging = "package: name='com.carriez.flutter_hbb' versionCode='2073' versionName='1.5.5'"
-        with mock.patch.object(release.subprocess, 'run') as run:
-            run.side_effect = [mock.Mock(stdout=line), mock.Mock(stdout=badging)]
-            release.stamp_android(args)
+        for output in (line, 'V2 Signer: certificate SHA-256 digest: ' + certificate):
+            with self.subTest(signer=output.split('certificate')[0]), mock.patch.object(release.subprocess, 'run') as run:
+                run.side_effect = [mock.Mock(stdout=output), mock.Mock(stdout=badging)]
+                release.stamp_android(args)
         self.assertEqual(json.loads(self.apk.with_suffix('.build.json').read_text())['certificate_sha256'], certificate)
         with mock.patch.object(release.subprocess, 'run') as run:
             run.side_effect = [mock.Mock(stdout=line + '\nSigner #1 certificate SHA-256 digest: ' + 'c' * 64), mock.Mock(stdout=badging)]

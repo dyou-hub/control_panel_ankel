@@ -111,7 +111,7 @@ def stamp_android(args):
     if f"versionCode='{apk_version_code}'" not in badging:
         raise ValueError('Android version code does not match the release configuration')
     certificates = {value.lower() for value in re.findall(
-        r'^Signer[^\r\n]* certificate SHA-256 digest: ([0-9a-fA-F]{64})\s*$', signer, re.MULTILINE)}
+        r'^[^\r\n]*Signer[^\r\n]* certificate SHA-256 digest: ([0-9a-fA-F]{64})\s*$', signer, re.MULTILINE)}
     if len(certificates) != 1:
         raise ValueError('Could not verify the Android signing certificate')
     if args.mode == 'release' and (debuggable or 'android debug' in signer.lower()):

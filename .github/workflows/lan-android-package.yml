@@ -10,6 +10,10 @@ name: LAN Android package from verified native build
         description: Exact application source commit used by that run
         type: string
         required: true
+      candidate_run:
+        description: Optional existing signed APK candidate run, to repeat verification only
+        type: string
+        default: ''
 permissions:
   contents: read
   actions: read
@@ -20,107 +24,157 @@ jobs:
       SOURCE_RUN: ${{ inputs.source_run }}
       SOURCE_COMMIT: ${{ inputs.source_commit }}
     steps:
-      - name: Verify native build provenance
-        uses: actions/github-script@d7906e4ad0b1822421a7e6a35d5ca353c962f410
-        with:
-          script: |
-            if (!/^\d+$/.test(process.env.SOURCE_RUN) || !/^[0-9a-f]{40}$/.test(process.env.SOURCE_COMMIT)) {
-              throw new Error('An exact run and source commit are required');
-            }
-            const {data: run} = await github.rest.actions.getWorkflowRun({...context.repo, run_id: process.env.SOURCE_RUN});
-            if (run.head_sha !== process.env.SOURCE_COMMIT || run.path !== '.github/workflows/lan-build.yml') {
-              throw new Error('The native build does not match the requested LAN source');
-            }
-            const {data: jobs} = await github.rest.actions.listJobsForWorkflowRun({...context.repo, run_id: process.env.SOURCE_RUN, per_page: 100});
-            const job = jobs.jobs.find(j => j.name === 'build rustdesk android apk aarch64-linux-android');
-            if (!job || !job.steps.some(s => s.name === 'Build rustdesk lib' && s.conclusion === 'success')) {
-              throw new Error('The original Android native build did not pass');
-            }
-      - name: Checkout corrected packaging tools
-        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
-        with:
-          persist-credentials: false
-      - name: Checkout exact application source
-        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
-        with:
-          ref: ${{ inputs.source_commit }}
-          path: app
-          submodules: recursive
-          persist-credentials: false
-      - name: Download matching native library
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
-        with:
-          github-token: ${{ github.token }}
-          run-id: ${{ inputs.source_run }}
-          name: librustdesk.so.aarch64-linux-android
-          path: app/.build/android-native
-      - name: Download matching bridge
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
-        with:
-          github-token: ${{ github.token }}
-          run-id: ${{ inputs.source_run }}
-          name: bridge-artifact
-          path: app
-      - name: Install Flutter
-        uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2
-        with:
-          channel: stable
-          flutter-version: 3.24.5
-      - name: Install Rust for Gradle dependency metadata
-        uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9
-        with:
-          toolchain: '1.75'
-      - name: Install Java 17
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y openjdk-17-jdk-headless
-      - name: Install matching Android NDK
-        id: ndk
-        uses: nttld/setup-ndk@ed92fe6cadad69be94a966a7ee3271275e62f779
-        with:
-          ndk-version: r28c
-      - name: Configure fixed release signing
-        env:
-          ANDROID_RELEASE_KEYSTORE_BASE64: ${{ secrets.ANDROID_RELEASE_KEYSTORE_BASE64 }}
-          ANDROID_RELEASE_STORE_PASSWORD: ${{ secrets.ANDROID_RELEASE_STORE_PASSWORD }}
-          ANDROID_RELEASE_KEY_PASSWORD: ${{ secrets.ANDROID_RELEASE_KEY_PASSWORD }}
-          ANDROID_RELEASE_KEY_ALIAS: ${{ secrets.ANDROID_RELEASE_KEY_ALIAS }}
-        run: python app/scripts/lan/configure-android-signing.py
-      - name: Build signed APK without recompiling native libraries
-        working-directory: app
-        env:
-          ANDROID_NDK_HOME: ${{ steps.ndk.outputs.ndk-path }}
-          JAVA_HOME: /usr/lib/jvm/java-17-openjdk-amd64
-        run: |
-          export PATH="$JAVA_HOME/bin:$PATH"
-          git -C "$FLUTTER_ROOT" apply "$GITHUB_WORKSPACE/app/.github/patches/flutter_3.24.4_dropdown_menu_enableFilter.diff"
-          mkdir -p flutter/android/app/src/main/jniLibs/arm64-v8a
-          cp .build/android-native/liblibrustdesk.so flutter/android/app/src/main/jniLibs/arm64-v8a/librustdesk.so
-          cp "$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/lib/aarch64-linux-android/libc++_shared.so" flutter/android/app/src/main/jniLibs/arm64-v8a/
-          sed -i 's/org.gradle.jvmargs=-Xmx1024M/org.gradle.jvmargs=-Xmx2g/g' flutter/android/gradle.properties
-          cd flutter
-          flutter pub get --enforce-lockfile
-          flutter build apk --release --target-platform android-arm64 --split-per-abi
-          mkdir -p "$GITHUB_WORKSPACE/signed-apk"
-          cp build/app/outputs/flutter-apk/app-arm64-v8a-release.apk "$GITHUB_WORKSPACE/signed-apk/rustdesk-1.5.5-aarch64.apk"
-      - name: Retain signed APK candidate for diagnostics
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
-        with:
-          name: lan-android-candidate-aarch64
-          path: signed-apk/*.apk
-          if-no-files-found: error
-      - name: Verify and stamp Android package
-        run: |
-          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
-          BUILD_TOOLS="$SDK_ROOT/build-tools/$(ls "$SDK_ROOT/build-tools" | sort -V | tail -n 1)"
-          "$BUILD_TOOLS/apksigner" verify --print-certs signed-apk/rustdesk-1.5.5-aarch64.apk
-          python scripts/lan/release.py stamp-android --apk signed-apk/rustdesk-1.5.5-aarch64.apk --build-tools "$BUILD_TOOLS" --commit "$SOURCE_COMMIT" --mode release
-      - name: Retain verified Android release
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
-        with:
-          name: lan-android-aarch64
-          path: signed-apk/
-          if-no-files-found: error
-      - name: Clean runner-local signing files
-        if: always()
-        run: python app/scripts/lan/configure-android-signing.py --cleanup
+    - name: Verify optional signed APK candidate provenance
+      if: inputs.candidate_run != ''
+      uses: actions/github-script@d7906e4ad0b1822421a7e6a35d5ca353c962f410
+      env:
+        CANDIDATE_RUN: ${{ inputs.candidate_run }}
+      with:
+        script: 'if (!/^\d+$/.test(process.env.CANDIDATE_RUN)) throw new Error(''Invalid candidate run'');
+
+          const {data: run} = await github.rest.actions.getWorkflowRun({...context.repo, run_id: process.env.CANDIDATE_RUN});
+
+          if (run.path !== ''.github/workflows/lan-android-package.yml'') throw new Error(''Unexpected candidate workflow'');
+
+          const {data} = await github.rest.actions.listJobsForWorkflowRun({...context.repo, run_id: process.env.CANDIDATE_RUN,
+          per_page: 100});
+
+          if (!data.jobs.some(j => j.steps.some(s => s.name === ''Build signed APK without recompiling native libraries''
+          && s.conclusion === ''success''))) throw new Error(''The candidate APK was not successfully built'');
+
+          '
+    - name: Download existing signed APK candidate
+      if: inputs.candidate_run != ''
+      uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+      with:
+        github-token: ${{ github.token }}
+        run-id: ${{ inputs.candidate_run }}
+        name: lan-android-candidate-aarch64
+        path: signed-apk
+    - name: Verify native build provenance
+      uses: actions/github-script@d7906e4ad0b1822421a7e6a35d5ca353c962f410
+      with:
+        script: "if (!/^\\d+$/.test(process.env.SOURCE_RUN) || !/^[0-9a-f]{40}$/.test(process.env.SOURCE_COMMIT)) {\n  throw\
+          \ new Error('An exact run and source commit are required');\n}\nconst {data: run} = await github.rest.actions.getWorkflowRun({...context.repo,\
+          \ run_id: process.env.SOURCE_RUN});\nif (run.head_sha !== process.env.SOURCE_COMMIT || run.path !== '.github/workflows/lan-build.yml')\
+          \ {\n  throw new Error('The native build does not match the requested LAN source');\n}\nconst {data: jobs} = await\
+          \ github.rest.actions.listJobsForWorkflowRun({...context.repo, run_id: process.env.SOURCE_RUN, per_page: 100});\n\
+          const job = jobs.jobs.find(j => j.name === 'build rustdesk android apk aarch64-linux-android');\nif (!job || !job.steps.some(s\
+          \ => s.name === 'Build rustdesk lib' && s.conclusion === 'success')) {\n  throw new Error('The original Android\
+          \ native build did not pass');\n}\n"
+    - name: Checkout corrected packaging tools
+      uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+      with:
+        persist-credentials: false
+    - name: Checkout exact application source
+      uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+      with:
+        ref: ${{ inputs.source_commit }}
+        path: app
+        submodules: recursive
+        persist-credentials: false
+    - name: Download matching native library
+      uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+      with:
+        github-token: ${{ github.token }}
+        run-id: ${{ inputs.source_run }}
+        name: librustdesk.so.aarch64-linux-android
+        path: app/.build/android-native
+      if: inputs.candidate_run == ''
+    - name: Download matching bridge
+      uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+      with:
+        github-token: ${{ github.token }}
+        run-id: ${{ inputs.source_run }}
+        name: bridge-artifact
+        path: app
+      if: inputs.candidate_run == ''
+    - name: Install Flutter
+      uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2
+      with:
+        channel: stable
+        flutter-version: 3.24.5
+      if: inputs.candidate_run == ''
+    - name: Install Rust for Gradle dependency metadata
+      uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9
+      with:
+        toolchain: '1.75'
+      if: inputs.candidate_run == ''
+    - name: Install Java 17
+      run: 'sudo apt-get update
+
+        sudo apt-get install -y openjdk-17-jdk-headless
+
+        '
+      if: inputs.candidate_run == ''
+    - name: Install matching Android NDK
+      id: ndk
+      uses: nttld/setup-ndk@ed92fe6cadad69be94a966a7ee3271275e62f779
+      with:
+        ndk-version: r28c
+      if: inputs.candidate_run == ''
+    - name: Configure fixed release signing
+      env:
+        ANDROID_RELEASE_KEYSTORE_BASE64: ${{ secrets.ANDROID_RELEASE_KEYSTORE_BASE64 }}
+        ANDROID_RELEASE_STORE_PASSWORD: ${{ secrets.ANDROID_RELEASE_STORE_PASSWORD }}
+        ANDROID_RELEASE_KEY_PASSWORD: ${{ secrets.ANDROID_RELEASE_KEY_PASSWORD }}
+        ANDROID_RELEASE_KEY_ALIAS: ${{ secrets.ANDROID_RELEASE_KEY_ALIAS }}
+      run: python app/scripts/lan/configure-android-signing.py
+      if: inputs.candidate_run == ''
+    - name: Build signed APK without recompiling native libraries
+      working-directory: app
+      env:
+        ANDROID_NDK_HOME: ${{ steps.ndk.outputs.ndk-path }}
+        JAVA_HOME: /usr/lib/jvm/java-17-openjdk-amd64
+      run: 'export PATH="$JAVA_HOME/bin:$PATH"
+
+        git -C "$FLUTTER_ROOT" apply "$GITHUB_WORKSPACE/app/.github/patches/flutter_3.24.4_dropdown_menu_enableFilter.diff"
+
+        mkdir -p flutter/android/app/src/main/jniLibs/arm64-v8a
+
+        cp .build/android-native/liblibrustdesk.so flutter/android/app/src/main/jniLibs/arm64-v8a/librustdesk.so
+
+        cp "$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/lib/aarch64-linux-android/libc++_shared.so"
+        flutter/android/app/src/main/jniLibs/arm64-v8a/
+
+        sed -i ''s/org.gradle.jvmargs=-Xmx1024M/org.gradle.jvmargs=-Xmx2g/g'' flutter/android/gradle.properties
+
+        cd flutter
+
+        flutter pub get --enforce-lockfile
+
+        flutter build apk --release --target-platform android-arm64 --split-per-abi
+
+        mkdir -p "$GITHUB_WORKSPACE/signed-apk"
+
+        cp build/app/outputs/flutter-apk/app-arm64-v8a-release.apk "$GITHUB_WORKSPACE/signed-apk/rustdesk-1.5.5-aarch64.apk"
+
+        '
+      if: inputs.candidate_run == ''
+    - name: Retain signed APK candidate for diagnostics
+      uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+      with:
+        name: lan-android-candidate-aarch64
+        path: signed-apk/*.apk
+        if-no-files-found: error
+      if: inputs.candidate_run == ''
+    - name: Verify and stamp Android package
+      run: 'SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+
+        BUILD_TOOLS="$SDK_ROOT/build-tools/$(ls "$SDK_ROOT/build-tools" | sort -V | tail -n 1)"
+
+        "$BUILD_TOOLS/apksigner" verify --print-certs signed-apk/rustdesk-1.5.5-aarch64.apk
+
+        python scripts/lan/release.py stamp-android --apk signed-apk/rustdesk-1.5.5-aarch64.apk --build-tools "$BUILD_TOOLS"
+        --commit "$SOURCE_COMMIT" --mode release
+
+        '
+    - name: Retain verified Android release
+      uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+      with:
+        name: lan-android-aarch64
+        path: signed-apk/
+        if-no-files-found: error
+    - name: Clean runner-local signing files
+      if: always()
+      run: python app/scripts/lan/configure-android-signing.py --cleanup
