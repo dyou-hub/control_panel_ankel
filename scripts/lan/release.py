@@ -172,6 +172,7 @@ def assemble(args):
             shutil.copy2(ROOT / f'packaging/lan/{platform}/使用说明.txt', stage / platform)
             shutil.copy2(ROOT / 'LICENCE', stage / platform / 'LICENCE')
         shutil.copy2(ROOT / 'docs/lan/使用指南.zh-CN.md', stage / '使用指南.md')
+        shutil.copy2(ROOT / 'docs/lan/INSTALLATION.en.md', stage / 'INSTALLATION.md')
         manifest = build_info('windows-and-android', args.commit, 'release')
         manifest.update(android_certificate_sha256=apk_info['certificate_sha256'],
                         windows_authenticode='not-configured', device_acceptance='pending',

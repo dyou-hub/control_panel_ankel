@@ -124,11 +124,8 @@ jobs:
         version: ${{ env.LLVM_VERSION }}
     - name: Install flutter
       id: flutter
-      uses: subosito/flutter-action@2783a3f08e1baf891508463f8c6653c258246225
-      with:
-        channel: stable
-        flutter-version: ${{ matrix.job.arch == 'aarch64' && env.FLUTTER_WINDOWS_ARM_VERSION || env.FLUTTER_VERSION }}
-        architecture: x64
+      shell: pwsh
+      run: ./scripts/lan/install-flutter-windows.ps1 -Version $env:FLUTTER_VERSION
     - name: Force arm64 Dart SDK + engine
       if: ${{ matrix.job.arch == 'aarch64' }}
       run: |
@@ -163,7 +160,7 @@ jobs:
         # The `main` release is re-uploaded in place: a new engine needs its hash here.
         if ((Get-FileHash windows-x64-release.zip -Algorithm SHA256).Hash -ne 'ec8cabf36ee4ff24c8d98de25b00e70781eb03876265aee84d0fe554a110036e') { throw 'windows-x64-release.zip: SHA-256 mismatch' }
         Expand-Archive -Path windows-x64-release.zip -DestinationPath windows-x64-release
-        mv -Force windows-x64-release/*  C:/hostedtoolcache/windows/flutter/stable-${{ env.FLUTTER_VERSION }}-x64/bin/cache/artifacts/engine/windows-x64-release/
+        Copy-Item -Path windows-x64-release/* -Destination (Join-Path $env:FLUTTER_ROOT 'bin/cache/artifacts/engine/windows-x64-release') -Recurse -Force
     - name: Patch flutter
       if: ${{ matrix.job.arch == 'x86_64' }}
       shell: bash

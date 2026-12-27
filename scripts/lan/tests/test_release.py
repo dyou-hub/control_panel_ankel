@@ -64,6 +64,7 @@ class ReleasePackagingTests(unittest.TestCase):
         self.assertEqual(len(list((folder / 'Source').glob('*.zip'))), 1)
         self.assertFalse(list(folder.glob('*.exe')))
         self.assertFalse(list(folder.glob('*.apk')))
+        self.assertTrue((folder / 'INSTALLATION.md').is_file())
         for line in (folder / 'SHA256SUMS.txt').read_text(encoding='utf-8').splitlines():
             digest, name = line.split('  ', 1)
             self.assertEqual(release.sha256(folder / name), digest)
