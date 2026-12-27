@@ -23,7 +23,8 @@ pub fn is_local_address(ip: IpAddr) -> bool {
             .to_ipv4_mapped()
             .map(|ip| is_local_address(IpAddr::V4(ip)))
             .unwrap_or_else(|| {
-                ip.is_loopback() || ip.is_unique_local() || ip.is_unicast_link_local()
+                let prefix = ip.segments()[0];
+                ip.is_loopback() || prefix & 0xfe00 == 0xfc00 || prefix & 0xffc0 == 0xfe80
             }),
     }
 }
@@ -195,6 +196,9 @@ mod tests {
             "10.1.2.3:21118",
             "127.0.0.1:21118",
             "[fd00::1]:21118",
+            "[fc00::1]:21118",
+            "[fe80::1]:21118",
+            "[febf::1]:21118",
             "[::1]:21118",
         ] {
             assert!(parse_endpoint(address).is_ok(), "{address}");
@@ -205,6 +209,9 @@ mod tests {
             "example.com:21118",
             "123456789",
             "0.0.0.0",
+            "[fe7f::1]:21118",
+            "[fec0::1]:21118",
+            "[2001:4860::8888]:21118",
         ] {
             assert!(parse_endpoint(address).is_err(), "{address}");
         }
