@@ -1,0 +1,8 @@
+{
+  "product": "RustDesk-LAN",
+  "version": "1.5.5",
+  "windows_arch": "x64",
+  "android_arch": "arm64",
+  "android_application_id": "com.carriez.flutter_hbb",
+  "android_version_code": 73
+}
