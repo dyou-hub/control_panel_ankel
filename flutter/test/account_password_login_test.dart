@@ -15,6 +15,9 @@ class _Binding extends Fake implements RustdeskImpl {
   Future<String?>? loginOptionsResponse;
 
   @override
+  String mainGetOptionSync({required String key, dynamic hint}) => '';
+
+  @override
   String translate(
           {required String name, required String locale, dynamic hint}) =>
       name.replaceAll('{', '').replaceAll('}', '');
