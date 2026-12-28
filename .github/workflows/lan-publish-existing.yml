@@ -1,0 +1,137 @@
+name: LAN publish existing Windows and Android artifacts
+'on':
+  workflow_dispatch:
+    inputs:
+      source_run:
+        description: Completed LAN run containing the Windows / Android release bundle
+        required: true
+        type: string
+      source_commit:
+        description: Exact source commit of that application build
+        required: true
+        type: string
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: lan-preview-publish
+  cancel-in-progress: false
+jobs:
+  publish-existing:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: write
+      actions: read
+    env:
+      SOURCE_RUN: ${{ inputs.source_run }}
+      SOURCE_COMMIT: ${{ inputs.source_commit }}
+    steps:
+      - name: Checkout verification scripts only
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+        with:
+          persist-credentials: false
+      - name: Test existing bundle verification
+        run: python -m unittest discover -s scripts/lan/tests -v
+      - name: Verify completed jobs and download the existing artifact on GitHub
+        uses: actions/github-script@d7906e4ad0b1822421a7e6a35d5ca353c962f410
+        with:
+          script: |
+            const fs = require('fs');
+            const crypto = require('crypto');
+            if (!/^\d+$/.test(process.env.SOURCE_RUN) || !/^[0-9a-f]{40}$/.test(process.env.SOURCE_COMMIT)) throw new Error('Invalid build identifiers');
+            const run_id = Number(process.env.SOURCE_RUN);
+            const release = (await github.rest.repos.getRelease({...context.repo, release_id: 499275377})).data;
+            if (!release.draft) throw new Error('The release is already published; no overwrite performed');
+            const run = (await github.rest.actions.getWorkflowRun({...context.repo, run_id})).data;
+            if (run.head_sha !== process.env.SOURCE_COMMIT || run.path !== '.github/workflows/lan-build.yml' || run.status !== 'completed') throw new Error('Unexpected application build');
+            const jobs = (await github.rest.actions.listJobsForWorkflowRun({...context.repo, run_id, per_page: 100})).data.jobs;
+            for (const name of ['release-preflight', 'x86_64-pc-windows-msvc', 'build rustdesk android apk aarch64-linux-android', 'Package Windows and Android release']) {
+              if (!jobs.some(job => job.name === name && job.conclusion === 'success')) throw new Error('Required job did not pass: ' + name);
+            }
+            const artifacts = (await github.rest.actions.listWorkflowRunArtifacts({...context.repo, run_id, per_page: 100})).data.artifacts;
+            const artifact = artifacts.find(item => item.name === 'lan-release-windows-android' && !item.expired);
+            if (!artifact || !/^sha256:[0-9a-f]{64}$/.test(artifact.digest || '')) throw new Error('Verified release artifact is unavailable');
+            const download = await github.rest.actions.downloadArtifact({...context.repo, artifact_id: artifact.id, archive_format: 'zip'});
+            const data = Buffer.from(download.data);
+            if ('sha256:' + crypto.createHash('sha256').update(data).digest('hex') !== artifact.digest) throw new Error('Actions artifact digest mismatch');
+            fs.mkdirSync('.build', {recursive: true});
+            fs.writeFileSync('.build/original-artifact.zip', data);
+            fs.writeFileSync('.build/provenance.json', JSON.stringify({source_run: run_id, source_run_number: run.run_number,
+              source_run_url: run.html_url, artifact_id: artifact.id, artifact_digest: artifact.digest,
+              publishing_workflow_commit: context.sha, publishing_run: context.runId}, null, 2));
+      - name: Extract the existing package without rebuilding
+        shell: python
+        run: |
+          from pathlib import PurePosixPath
+          import zipfile
+          with zipfile.ZipFile('.build/original-artifact.zip') as archive:
+              for entry in archive.infolist():
+                  name = PurePosixPath(entry.filename)
+                  if name.is_absolute() or '..' in name.parts or '\\' in entry.filename or ':' in entry.filename or (entry.external_attr >> 16 & 0o170000) == 0o120000:
+                      raise ValueError('Unsafe artifact entry')
+              if archive.testzip(): raise ValueError('Corrupt original artifact')
+              archive.extractall('.build/original')
+      - name: Verify original payloads and prepare upload checksums
+        run: python scripts/lan/prepare-existing-release.py --artifact .build/original --output .build/assets --commit "$SOURCE_COMMIT" --provenance .build/provenance.json
+      - name: Upload existing packages and publish the preview
+        uses: actions/github-script@d7906e4ad0b1822421a7e6a35d5ca353c962f410
+        with:
+          script: |
+            const fs = require('fs');
+            const crypto = require('crypto');
+            const release_id = 499275377;
+            const tag_name = 'v1.5.5-lan.1-preview';
+            const release = (await github.rest.repos.getRelease({...context.repo, release_id})).data;
+            if (!release.draft) throw new Error('The release is already published; no overwrite performed');
+            const manifest = JSON.parse(fs.readFileSync('.build/assets/release-manifest.json', 'utf8'));
+            const provenance = JSON.parse(fs.readFileSync('.build/assets/build-provenance.json', 'utf8'));
+            if (manifest.source_commit !== process.env.SOURCE_COMMIT || manifest.build_mode !== 'release') throw new Error('Application provenance mismatch');
+            try {
+              const ref = (await github.rest.git.getRef({...context.repo, ref: 'tags/' + tag_name})).data;
+              const target = ref.object.type === 'tag' ? (await github.rest.git.getTag({...context.repo, tag_sha: ref.object.sha})).data.object.sha : ref.object.sha;
+              if (target !== process.env.SOURCE_COMMIT) throw new Error('The existing release tag points to a different application commit');
+            } catch (error) {
+              if (error.status !== 404) throw error;
+            }
+            const files = fs.readdirSync('.build/assets').sort();
+            const sums = fs.readFileSync('.build/assets/SHA256SUMS.txt', 'utf8').trim().split('\n');
+            for (const line of sums) {
+              const [hash, name] = line.split('  ');
+              if (!/^[A-Za-z0-9._-]+$/.test(name) || crypto.createHash('sha256').update(fs.readFileSync('.build/assets/' + name)).digest('hex') !== hash) throw new Error('Upload checksum mismatch');
+            }
+            for (const name of files) {
+              const data = fs.readFileSync('.build/assets/' + name);
+              const digest = 'sha256:' + crypto.createHash('sha256').update(data).digest('hex');
+              const previous = release.assets.find(item => item.name === name);
+              if (previous) {
+                if (previous.digest !== digest || previous.size !== data.length) throw new Error('Existing release asset differs: ' + name);
+              } else {
+                const uploaded = (await github.rest.repos.uploadReleaseAsset({...context.repo, release_id, name, data,
+                  headers: {'content-type': 'application/octet-stream', 'content-length': data.length}})).data;
+                if (uploaded.digest !== digest || uploaded.size !== data.length) throw new Error('Uploaded asset hash mismatch: ' + name);
+              }
+              core.info('Uploaded or verified existing asset: ' + name);
+            }
+            const buildUrl = `https://github.com/${context.repo.owner}/${context.repo.repo}/actions/runs/${process.env.SOURCE_RUN}`;
+            const publishUrl = `https://github.com/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`;
+            const body = `复用第 ${provenance.source_run_number} 次已完成构建的 Windows x64 和 Android ARM64 安装包；本次没有重新编译应用。\n\n` +
+              `### 安装\n\n` +
+              `- Windows：下载 windows-x64.msi，双击安装。主控端和被控端安装同一个包；无人值守需启用后台服务并设置自己的访问密码。\n` +
+              `- 安卓 ARM64：下载 android-arm64.apk 并安装。被控手机需要现场批准屏幕采集，并按需启用无障碍和文件权限。\n` +
+              `- 完整 release.zip 保留 Windows、Android、Source 分目录；Portable 中 DLL 和 data 必须一起保留。\n` +
+              `- 两端接入同一局域网，用被控端 IP 和完整公钥配对，再通过访问密码或现场确认。无需固定服务器；右 Ctrl、配置的 F12 或工具栏可释放输入。\n\n` +
+              `详细安装步骤见 INSTALLATION.md，下载校验见 SHA256SUMS.txt。\n\n` +
+              `### 构建来源与验证\n\n` +
+              `源码提交：${process.env.SOURCE_COMMIT}。[第 ${provenance.source_run_number} 次原始构建](${buildUrl})；[复用产物校验与发布](${publishUrl})。\n\n` +
+              `Windows 和安卓构建、Windows Rust 测试与 MSI 安装／服务启动检查、安卓签名／版本／非调试校验及总包组装均已成功。原整轮显示 Cancelled，是因为 Intel Mac 任务被取消；本次发布只包含 Windows 和安卓。\n\n` +
+              `已核对原始 Actions ZIP 摘要、发布清单、所有文件哈希、完整发布 ZIP 与平台包来源，上传后再次核对 GitHub 文件摘要。原 MSI、APK、发布 ZIP 和对应源码 ZIP 均保留原字节。\n\n` +
+              `### 预览版限制\n\n` +
+              `2K／60 FPS、双机文件传输、跨平台真机互通、重启后的登录界面控制仍待真机验收。Windows 未配置商业 Authenticode 签名。安卓沿用 RustDesk 应用标识，不同签名旧版本可能无法直接覆盖安装，请先备份设置。\n\n` +
+              `这是基于 RustDesk 1.5.5 的独立 AGPL-3.0 定制项目，非官方 RustDesk 发布。完整对应源码与 LICENCE 随附。安卓证书 SHA-256：${manifest.android_certificate_sha256}。`;
+            const updated = (await github.rest.repos.updateRelease({...context.repo, release_id, tag_name,
+              target_commitish: process.env.SOURCE_COMMIT, name: 'RustDesk LAN 1.5.5 — Windows and Android Preview',
+              body, draft: false, prerelease: true})).data;
+            await core.summary.addHeading('Existing Windows / Android packages published')
+              .addLink('Open the preview release', updated.html_url).addRaw('\nNo applications were rebuilt.\n').write();
+            core.info('Published preview: ' + updated.html_url);
